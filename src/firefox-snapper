@@ -1,0 +1,631 @@
+
+#!/usr/bin/env bash
+#
+# FOXSNAP 1.1
+# Firefox Snapshot / Diff / Verify / Merge / Restore
+#
+# Requirements: Bash 4.3+, find, cp, tar, sha256sum,
+#               sort, awk, diff, join, pgrep, readlink
+#
+# Commands:
+#   discover
+#   snapshot
+#   list
+#   diff A B
+#   verify SNAPSHOT
+#   merge BASE OURS THEIRS
+#   restore SNAPSHOT
+#   pack SNAPSHOT
+#   unpack ARCHIVE
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 077
+
+VERSION="1.1"
+BASE="${FOXSNAP_DIR:-$HOME/.foxsnap}"
+SNAPDIR="$BASE/snapshots"
+TMPDIR_FOX="$BASE/tmp"
+
+mkdir -p "$SNAPDIR" "$TMPDIR_FOX"
+
+for cmd in find cp tar sha256sum sort awk diff join pgrep readlink; do
+    command -v "$cmd" >/dev/null 2>&1 ||
+        { echo "Missing dependency: $cmd" >&2; exit 1; }
+done
+
+log()  { printf '[*] %s\n' "$*"; }
+ok()   { printf '[+] %s\n' "$*"; }
+warn() { printf '[!] %s\n' "$*" >&2; }
+die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+
+timestamp() {
+    date -u '+%Y%m%dT%H%M%SZ'
+}
+
+valid_snapshot() {
+    [[ -d "$1" &&
+       -f "$1/manifest.sha256" &&
+       -f "$1/roots.tsv" &&
+       -d "$1/data" ]]
+}
+
+# ------------------------------------------------------------
+# DISCOVERY
+# ------------------------------------------------------------
+
+declare -a ROOTS=()
+declare -a ROOT_NAMES=()
+
+discover_roots() {
+    ROOTS=()
+    ROOT_NAMES=()
+
+    local -a candidates=(
+        "$HOME/.mozilla/firefox"
+        "$HOME/.mozilla/firefox-esr"
+        "$HOME/.config/mozilla/firefox"
+        "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"
+        "$HOME/.var/app/org.mozilla.firefox/.config/mozilla/firefox"
+        "$HOME/.var/app/org.mozilla.firefox-nightly/.mozilla/firefox"
+        "$HOME/snap/firefox/common/.mozilla/firefox"
+        "$HOME/snap/firefox-esr/common/.mozilla/firefox"
+    )
+
+    local root existing duplicate i=0
+
+    for root in "${candidates[@]}"; do
+        [[ -d "$root" && -f "$root/profiles.ini" ]] || continue
+
+        root="$(cd "$root" && pwd -P)"
+        duplicate=0
+
+        for existing in "${ROOTS[@]:-}"; do
+            [[ "$existing" == "$root" ]] && duplicate=1
+        done
+
+        ((duplicate)) && continue
+
+        ROOTS+=("$root")
+        ((i+=1))
+        ROOT_NAMES+=("root_$(printf '%03d' "$i")")
+    done
+}
+
+
+discover_profiles() {
+    local root="$1"
+
+    awk -v base="$root" '
+        function emit() {
+            if (profile_path == "") return
+
+            if (is_relative == "1")
+                full_path = base "/" profile_path
+            else
+                full_path = profile_path
+
+            printf "%s\t%s\t%s\n", profile_name, full_path, is_default
+        }
+
+        /^\[Profile/ {
+            emit()
+            profile_name = ""
+            profile_path = ""
+            is_relative = "1"
+            is_default = "0"
+        }
+
+        /^Name=/ {
+            profile_name = substr($0, 6)
+        }
+
+        /^Path=/ {
+            profile_path = substr($0, 6)
+        }
+
+        /^IsRelative=/ {
+            is_relative = substr($0, 12)
+        }
+
+        /^Default=/ {
+            is_default = substr($0, 9)
+        }
+
+        END {
+            emit()
+        }
+    ' "$root/profiles.ini"
+}
+
+
+cmd_discover() {
+    discover_roots
+
+    echo
+    echo "FOXSNAP $VERSION - DISCOVERY"
+    echo "============================"
+
+    if ((${#ROOTS[@]} == 0)); then
+        warn "No Firefox profile roots found."
+        return 1
+    fi
+
+    local i name path default count
+
+    for i in "${!ROOTS[@]}"; do
+        echo
+        printf 'ROOT: %s\n' "${ROOT_NAMES[$i]}"
+        printf 'Path: %s\n' "${ROOTS[$i]}"
+
+        count=0
+
+        while IFS=$'\t' read -r name path default; do
+            [[ -n "$path" ]] || continue
+            ((count+=1))
+
+            printf '\n  Profile %03d\n' "$count"
+            printf '  Name: %s\n' "${name:-unknown}"
+            printf '  Path: %s\n' "$path"
+            printf '  Default: %s\n' "$([[ "$default" == 1 ]] && echo yes || echo no)"
+            printf '  Exists: %s\n' "$([[ -d "$path" ]] && echo yes || echo no)"
+        done < <(discover_profiles "${ROOTS[$i]}")
+
+        printf '\nProfiles: %s\n' "$count"
+    done
+
+    echo
+    ok "Roots: ${#ROOTS[@]}"
+}
+
+# ------------------------------------------------------------
+# MANIFEST
+# ------------------------------------------------------------
+
+generate_manifest() {
+    local snapshot="$1"
+    local output="$snapshot/manifest.sha256"
+    local file rel hash
+
+    : > "$output"
+
+    while IFS= read -r -d '' file; do
+        rel="${file#"$snapshot/data/"}"
+        hash="$(sha256sum < "$file")"
+        hash="${hash%% *}"
+        printf '%s\t%s\n' "$hash" "$rel" >> "$output"
+    done < <(find "$snapshot/data" -type f -print0 | sort -z)
+
+    while IFS= read -r -d '' file; do
+        rel="${file#"$snapshot/data/"}"
+        hash="$(readlink "$file" | sha256sum)"
+        hash="${hash%% *}"
+        printf 'LINK:%s\t%s\n' "$hash" "$rel" >> "$output"
+    done < <(find "$snapshot/data" -type l -print0 | sort -z)
+
+    sort -o "$output" "$output"
+}
+
+# ------------------------------------------------------------
+# SNAPSHOT
+# ------------------------------------------------------------
+
+firefox_running() {
+    local proc
+    for proc in firefox firefox-esr firefox-bin; do
+        pgrep -x "$proc" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+cmd_snapshot() {
+    if firefox_running; then
+        warn "Firefox is running. Close it for a consistent snapshot."
+        read -r -p "Continue anyway? [y/N] " answer
+        [[ "$answer" =~ ^[Yy]$ ]] || return 1
+    fi
+
+    discover_roots
+    ((${#ROOTS[@]} > 0)) || die "No profile roots found."
+
+    local host name target root id i
+
+    host="$(hostname 2>/dev/null || echo unknown)"
+    host="${host//[^a-zA-Z0-9._-]/_}"
+    name="foxsnap_${host}_$(timestamp)"
+    target="$SNAPDIR/$name"
+
+    [[ ! -e "$target" ]] || die "Snapshot already exists."
+
+    mkdir -p "$target/data"
+    : > "$target/roots.tsv"
+
+    {
+        echo "FOXSNAP_VERSION=$VERSION"
+        echo "HOST=$host"
+        echo "DATE=$(timestamp)"
+        echo "OS=$(uname -s)"
+        echo "ARCH=$(uname -m)"
+        echo "KERNEL=$(uname -r)"
+    } > "$target/info.txt"
+
+    for i in "${!ROOTS[@]}"; do
+        root="${ROOTS[$i]}"
+        id="${ROOT_NAMES[$i]}"
+
+        log "Copying $root"
+        mkdir -p "$target/data/$id"
+        cp -a "$root/." "$target/data/$id/"
+        printf '%s\t%s\n' "$id" "$root" >> "$target/roots.tsv"
+    done
+
+    generate_manifest "$target"
+
+    (
+        cd "$target"
+        sha256sum manifest.sha256 roots.tsv info.txt > CHECKSUMS.sha256
+    )
+
+    ok "Snapshot created: $target"
+    printf 'Files: %s\n' "$(wc -l < "$target/manifest.sha256")"
+}
+
+# ------------------------------------------------------------
+# LIST
+# ------------------------------------------------------------
+
+cmd_list() {
+    local snap
+
+    echo "FOXSNAP SNAPSHOTS"
+    echo
+
+    for snap in "$SNAPDIR"/*; do
+        valid_snapshot "$snap" || continue
+        printf '%-48s %s files\n' \
+            "$(basename "$snap")" \
+            "$(wc -l < "$snap/manifest.sha256")"
+    done
+}
+
+# ------------------------------------------------------------
+# VERIFY
+# ------------------------------------------------------------
+
+cmd_verify() {
+    local snap="$1"
+    valid_snapshot "$snap" || die "Invalid snapshot."
+
+    local temp
+    temp="$(mktemp -d "$TMPDIR_FOX/verify.XXXXXX")"
+
+    cp -a "$snap/data" "$temp/"
+    generate_manifest "$temp"
+
+    if diff -u "$snap/manifest.sha256" "$temp/manifest.sha256"; then
+        ok "Integrity verified."
+        rm -rf "$temp"
+    else
+        rm -rf "$temp"
+        die "Integrity verification failed."
+    fi
+}
+
+# ------------------------------------------------------------
+# DIFF
+# ------------------------------------------------------------
+
+cmd_diff() {
+    local a="$1" b="$2"
+
+    valid_snapshot "$a" || die "Invalid snapshot A."
+    valid_snapshot "$b" || die "Invalid snapshot B."
+
+    local temp hash path
+    temp="$(mktemp -d "$TMPDIR_FOX/diff.XXXXXX")"
+
+    while IFS=$'\t' read -r hash path; do
+        printf '%s\t%s\n' "$path" "$hash"
+    done < "$a/manifest.sha256" | sort > "$temp/a"
+
+    while IFS=$'\t' read -r hash path; do
+        printf '%s\t%s\n' "$path" "$hash"
+    done < "$b/manifest.sha256" | sort > "$temp/b"
+
+    echo
+    echo "FOXSNAP DIFF"
+    echo "A: $(basename "$a")"
+    echo "B: $(basename "$b")"
+    echo
+
+    join -t "$(printf '\t')" -a 1 -a 2 -e '-' \
+        -o '0,1.2,2.2' "$temp/a" "$temp/b" |
+    awk -F '\t' '
+        $2 == "-" { print "[REMOVED]  " $1; next }
+        $3 == "-" { print "[ADDED]    " $1; next }
+        $2 != $3   { print "[MODIFIED] " $1 }
+    '
+
+    rm -rf "$temp"
+}
+
+# ------------------------------------------------------------
+# THREE-WAY MERGE
+# ------------------------------------------------------------
+
+file_hash() {
+    local file="$1"
+
+    if [[ -L "$file" ]]; then
+        printf 'LINK:'
+        readlink "$file" | sha256sum | awk '{print $1}'
+    elif [[ -f "$file" ]]; then
+        sha256sum < "$file" | awk '{print $1}'
+    else
+        printf 'MISSING'
+    fi
+}
+
+resolve_conflict() {
+    local path="$1" base="$2" ours="$3" theirs="$4" output="$5"
+    local choice
+
+    while true; do
+        echo
+        printf 'CONFLICT: %s\n' "$path"
+        echo "  [o] Keep OURS"
+        echo "  [t] Keep THEIRS"
+        echo "  [b] Keep BASE"
+        echo "  [k] Keep both"
+        echo "  [s] Skip"
+        echo "  [q] Abort"
+
+        read -r -p "Choice: " choice
+
+        case "$choice" in
+            o)
+                [[ -e "$ours" || -L "$ours" ]] && cp -a "$ours" "$output"
+                return
+                ;;
+            t)
+                [[ -e "$theirs" || -L "$theirs" ]] && cp -a "$theirs" "$output"
+                return
+                ;;
+            b)
+                [[ -e "$base" || -L "$base" ]] && cp -a "$base" "$output"
+                return
+                ;;
+            k)
+                [[ -e "$ours" || -L "$ours" ]] && cp -a "$ours" "$output"
+                [[ -e "$theirs" || -L "$theirs" ]] && cp -a "$theirs" "${output}.THEIRS"
+                return
+                ;;
+            s) return ;;
+            q) die "Merge aborted." ;;
+            *) warn "Invalid choice." ;;
+        esac
+    done
+}
+
+merge_one() {
+    local path="$1" base="$2" ours="$3" theirs="$4" output="$5"
+    local hb ho ht
+
+    hb="$(file_hash "$base")"
+    ho="$(file_hash "$ours")"
+    ht="$(file_hash "$theirs")"
+
+    if [[ "$ho" == "$hb" && "$ht" == "$hb" ]]; then
+        [[ "$hb" != MISSING ]] && cp -a "$base" "$output"
+        return
+    fi
+
+    if [[ "$ht" == "$hb" ]]; then
+        [[ "$ho" != MISSING ]] && cp -a "$ours" "$output"
+        return
+    fi
+
+    if [[ "$ho" == "$hb" ]]; then
+        [[ "$ht" != MISSING ]] && cp -a "$theirs" "$output"
+        return
+    fi
+
+    if [[ "$ho" == "$ht" ]]; then
+        [[ "$ho" != MISSING ]] && cp -a "$ours" "$output"
+        return
+    fi
+
+    resolve_conflict "$path" "$base" "$ours" "$theirs" "$output"
+}
+
+cmd_merge() {
+    local base="$1" ours="$2" theirs="$3"
+
+    valid_snapshot "$base" || die "Invalid BASE."
+    valid_snapshot "$ours" || die "Invalid OURS."
+    valid_snapshot "$theirs" || die "Invalid THEIRS."
+
+    local output="$SNAPDIR/foxsnap_merge_$(timestamp)"
+    [[ ! -e "$output" ]] || die "Output already exists."
+
+    local temp
+    temp="$(mktemp -d "$TMPDIR_FOX/merge.XXXXXX")"
+    mkdir -p "$output/data"
+
+    find "$base/data" "$ours/data" "$theirs/data" \
+        \( -type f -o -type l \) -printf '%P\n' |
+        sort -u > "$temp/paths"
+
+    local path b o t out
+
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+
+        b="$base/data/$path"
+        o="$ours/data/$path"
+        t="$theirs/data/$path"
+        out="$output/data/$path"
+
+        mkdir -p "$(dirname "$out")"
+        merge_one "$path" "$b" "$o" "$t" "$out"
+    done < "$temp/paths"
+
+    cp "$ours/roots.tsv" "$output/roots.tsv"
+
+    {
+        echo "FOXSNAP_VERSION=$VERSION"
+        echo "MERGE_DATE=$(timestamp)"
+        echo "BASE=$(basename "$base")"
+        echo "OURS=$(basename "$ours")"
+        echo "THEIRS=$(basename "$theirs")"
+    } > "$output/info.txt"
+
+    generate_manifest "$output"
+
+    (
+        cd "$output"
+        sha256sum manifest.sha256 roots.tsv info.txt > CHECKSUMS.sha256
+    )
+
+    rm -rf "$temp"
+    ok "Merge created: $output"
+}
+
+# ------------------------------------------------------------
+# RESTORE
+# ------------------------------------------------------------
+
+cmd_restore() {
+    local snap="$1"
+    valid_snapshot "$snap" || die "Invalid snapshot."
+    firefox_running && die "Close Firefox before restore."
+
+    warn "Restore overwrites profile data."
+    read -r -p "Type RESTORE to continue: " answer
+    [[ "$answer" == RESTORE ]] || die "Cancelled."
+
+    local id original safety
+
+    while IFS=$'\t' read -r id original; do
+        [[ "$original" == /* ]] || die "Invalid destination."
+        [[ -d "$snap/data/$id" ]] || die "Missing root."
+
+        if [[ -e "$original" ]]; then
+            safety="$BASE/restore-safety/$(timestamp)/$id"
+            mkdir -p "$safety"
+            cp -a "$original/." "$safety/"
+            find "$original" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        else
+            mkdir -p "$original"
+        fi
+
+        cp -a "$snap/data/$id/." "$original/"
+        ok "Restored: $original"
+    done < "$snap/roots.tsv"
+}
+
+# ------------------------------------------------------------
+# PACK / UNPACK
+# ------------------------------------------------------------
+
+cmd_pack() {
+    local snap="$1"
+    valid_snapshot "$snap" || die "Invalid snapshot."
+
+    tar -czf "$snap.tar.gz" -C "$(dirname "$snap")" "$(basename "$snap")"
+    sha256sum "$snap.tar.gz" > "$snap.tar.gz.sha256"
+    ok "Archive created: $snap.tar.gz"
+}
+
+cmd_unpack() {
+    local archive="$1"
+    [[ -f "$archive" ]] || die "Archive not found."
+
+    local temp
+    temp="$(mktemp -d "$TMPDIR_FOX/unpack.XXXXXX")"
+
+    if tar -tzf "$archive" | awk '
+        /^\// { bad=1 }
+        /(^|\/)\.\.(\/|$)/ { bad=1 }
+        END { exit bad ? 0 : 1 }
+    '; then
+        rm -rf "$temp"
+        die "Unsafe archive paths."
+    fi
+
+    tar -xzf "$archive" -C "$temp"
+
+    local item
+
+    for item in "$temp"/*; do
+        valid_snapshot "$item" || continue
+        [[ ! -e "$SNAPDIR/$(basename "$item")" ]] || die "Snapshot exists."
+
+        mv "$item" "$SNAPDIR/"
+        ok "Imported: $(basename "$item")"
+    done
+
+    rm -rf "$temp"
+}
+
+# ------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------
+
+usage() {
+    cat <<'EOF'
+FOXSNAP 1.1
+
+Usage:
+  firefox-snapper discover
+  firefox-snapper snapshot
+  firefox-snapper list
+  firefox-snapper diff A B
+  firefox-snapper verify SNAPSHOT
+  firefox-snapper merge BASE OURS THEIRS
+  firefox-snapper restore SNAPSHOT
+  firefox-snapper pack SNAPSHOT
+  firefox-snapper unpack ARCHIVE
+
+Environment:
+  FOXSNAP_DIR=/custom/path
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+
+    case "$cmd" in
+        discover) cmd_discover ;;
+        snapshot|backup) cmd_snapshot ;;
+        list) cmd_list ;;
+        diff)
+            [[ $# == 3 ]] || die "Usage: diff A B"
+            cmd_diff "$2" "$3"
+            ;;
+        verify)
+            [[ $# == 2 ]] || die "Usage: verify SNAPSHOT"
+            cmd_verify "$2"
+            ;;
+        merge)
+            [[ $# == 4 ]] || die "Usage: merge BASE OURS THEIRS"
+            cmd_merge "$2" "$3" "$4"
+            ;;
+        restore)
+            [[ $# == 2 ]] || die "Usage: restore SNAPSHOT"
+            cmd_restore "$2"
+            ;;
+        pack)
+            [[ $# == 2 ]] || die "Usage: pack SNAPSHOT"
+            cmd_pack "$2"
+            ;;
+        unpack)
+            [[ $# == 2 ]] || die "Usage: unpack ARCHIVE"
+            cmd_unpack "$2"
+            ;;
+        help|-h|--help) usage ;;
+        *) die "Unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"
