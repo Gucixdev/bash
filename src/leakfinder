@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# leakfinder - watch a running program for leaks and stalls, from outside, with nothing but /proc.
+# Samples one process for a while and says what is growing (memory, file descriptors, threads, mappings, deleted-but-open
+# files, zombie children), how much it context-switches and migrates, and whether its threads are stuck or spinning.
+#
+# usage: leakfinder [-t SECS] [-i SECS] [--csv FILE] [--min-grow KIB] PID|NAME
+#        leakfinder [-t SECS] [-i SECS] [--csv FILE] -- COMMAND [ARGS...]   start it, watch it, report how it ended
+#        leakfinder scan [-t SECS] [-n COUNT]                               who grows, among all your processes
+#        leakfinder deep leak -- COMMAND [ARGS...]                          allocation-level leaks (valgrind or heaptrack)
+#        leakfinder deep race -- COMMAND [ARGS...]                          data races and lock-order errors (helgrind)
+#
+#   -t SECS          how long to watch (default 20; a slow leak needs minutes)
+#   -i SECS          seconds between samples (default 1)
+#   --csv FILE       also write every sample as tab-separated lines
+#   --min-grow KIB   memory growth that counts at all (default 1024)
+#   -n COUNT         scan: how many processes to list (default 10)
+#   NAME             the newest process of that name (pgrep -x, then pgrep -f)
+#
+# Exit status: 0 nothing found, 1 something to look at (WATCH or PROBLEM lines), 2 usage, 3 a tool is missing.
+#
+# What the verdicts mean - they are heuristics on a short window, not proofs:
+#   memory   anonymous memory (heap, stacks, mmap) that kept rising: a least-squares fit, steps that went up, and a size.
+#            Caches and warm-up rise too, so watch longer before believing it; file-backed memory is not counted.
+#   fds      descriptors rarely fall by themselves: a rise, split into sockets, pipes, files and deleted files.
+#   switches voluntary = the thread blocked (lock, I/O, sleep); involuntary = the kernel took the CPU away.
+#            Many voluntary at low CPU is a lock convoy or a chatty wake-up loop; many involuntary means more runnable
+#            threads than CPUs.
+#   stalls   threads stuck in uninterruptible sleep (D), one thread spinning, or no thread doing anything for the whole
+#            window (hung or just idle: the report gives the gdb line that tells which).
+# A race cannot be seen from outside. leakfinder shows the symptoms (stalls, convoys); `deep race` runs the program
+# under helgrind, which finds the race itself (needs valgrind, and makes the program 20-100 times slower).
+
+case ${1:-} in -h | --help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;; esac
+
+die() { echo "leakfinder: $*" >&2; exit "${2:-2}"; }
+num() { case $1 in '' | *[!0-9.]*) return 1 ;; esac; }
+
+secs=20 step=1 csv='' mingrow=1024 count=10 mode=watch target='' deep=''
+cmd=()
+while [ $# -gt 0 ]; do
+	case $1 in
+	-t) [ $# -ge 2 ] && num "$2" || die "-t needs a number of seconds"; secs=$2; shift 2 ;;
+	-i) [ $# -ge 2 ] && num "$2" || die "-i needs a number of seconds"; step=$2; shift 2 ;;
+	-n) [ $# -ge 2 ] && num "$2" || die "-n needs a number"; count=$2; shift 2 ;;
+	--csv) [ $# -ge 2 ] || die "--csv needs a file"; csv=$2; shift 2 ;;
+	--min-grow) [ $# -ge 2 ] && num "$2" || die "--min-grow needs a number of KiB"; mingrow=$2; shift 2 ;;
+	scan) mode=scan; shift ;;
+	deep)
+		mode=deep
+		case ${2:-} in leak | race) deep=$2 ;; *) die "deep needs leak or race" ;; esac
+		shift 2 ;;
+	--) shift; cmd=("$@"); [ "$mode" = watch ] && mode=run; break ;;
+	-?*) die "unknown option $1" ;;
+	*) [ -z "$target" ] || die "one PID or NAME only"; target=$1; shift ;;
+	esac
+done
+[ -d /proc/self ] || die "needs Linux (/proc)" 3
+awk "BEGIN { exit !($secs > 0 && $step > 0) }" || die "-t and -i must be above 0"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/leakfinder.XXXXXX") || exit 2
+child='' prog=''
+cleanup() {
+	[ -n "$prog" ] && kill "$prog" 2> /dev/null
+	[ -n "$child" ] && kill "$child" 2> /dev/null
+	[ -n "$child" ] && wait "$child" 2> /dev/null
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ---- deep: the tools that look inside the program ---------------------------------------------------------------------
+if [ "$mode" = deep ]; then
+	[ ${#cmd[@]} -gt 0 ] || die "deep $deep needs -- COMMAND"
+	if [ "$deep" = leak ]; then
+		if command -v valgrind > /dev/null; then
+			exec valgrind --leak-check=full --show-leak-kinds=definite,possible --error-exitcode=1 "${cmd[@]}"
+		elif command -v heaptrack > /dev/null && command -v heaptrack_print > /dev/null; then
+			heaptrack -o "$tmp/ht" "${cmd[@]}" > "$tmp/ht.log" 2>&1
+			st=$?
+			f=''
+			for g in "$tmp"/ht*.gz "$tmp"/ht*.zst; do [ -f "$g" ] && f=$g && break; done
+			[ -n "$f" ] || { cat "$tmp/ht.log" >&2; die "heaptrack wrote no data" 3; }
+			echo "leakfinder: program exited with status $st; allocations that were never freed (heaptrack):"
+			heaptrack_print -f "$f" -l 1 -p 0 -a 0 -T 0 -n 10 2> /dev/null | sed -n '/MOST MEMORY LEAKED/,$p' | head -60
+			exit 0
+		fi
+		die "deep leak needs valgrind or heaptrack (and a build with debug info for readable stacks)" 3
+	fi
+	command -v valgrind > /dev/null ||
+		die "deep race needs valgrind (helgrind). Without it: build with -fsanitize=thread (C/C++/Rust nightly), or 'go test -race'" 3
+	exec valgrind --tool=helgrind "${cmd[@]}"
+fi
+
+# ---- scan: who grows among all processes --------------------------------------------------------------------------------
+snapshot() { # prints: pid name anon_kib threads fds
+	local d p fds
+	for d in /proc/[0-9]*; do
+		p=${d#/proc/}
+		[ -r "$d/status" ] || continue
+		fds=$(find "$d/fd" -maxdepth 1 -type l 2> /dev/null | wc -l)
+		awk -v p="$p" -v f="$fds" '/^Name:/ { n = $2 } /^RssAnon:/ { a = $2 } /^Threads:/ { t = $2 } END { print p, n, a + 0, t + 0, f }' "$d/status" 2> /dev/null
+	done
+}
+
+if [ "$mode" = scan ]; then
+	snapshot > "$tmp/a"
+	start=$EPOCHREALTIME
+	sleep "$secs"
+	snapshot > "$tmp/b"
+	awk -v n="$count" -v dt="$(awk "BEGIN { printf \"%.1f\", $EPOCHREALTIME - $start }")" -v min="$mingrow" '
+		function kib(x,   a) { a = x < 0 ? -x : x; return a >= 1048576 ? sprintf("%+.1f GiB", x / 1048576) : a >= 1024 ? sprintf("%+.1f MiB", x / 1024) : sprintf("%+d KiB", x) }
+		NR == FNR { na[$1] = $3; nt[$1] = $4; nf[$1] = $5; next }
+		($1 in na) {
+			da = $3 - na[$1]; df = $5 - nf[$1]; dt2 = $4 - nt[$1]
+			if (da > 0 || df > 0 || dt2 > 0) {
+				row[++k] = sprintf("%10d  %-16s %12s %6s fds %6s threads", $1, $2, kib(da), (df >= 0 ? "+" : "") df, (dt2 >= 0 ? "+" : "") dt2)
+				key[k] = da + 1000 * df + 4096 * dt2
+			}
+		}
+		END {
+			printf "scan: change over %s s, biggest first (anonymous memory, descriptors, threads)\n", dt
+			if (!k) { print "nothing grew"; exit 0 }
+			for (i = 1; i <= k; i++) { m = i; for (j = i + 1; j <= k; j++) if (key[j] > key[m]) m = j; t = key[i]; key[i] = key[m]; key[m] = t; t = row[i]; row[i] = row[m]; row[m] = t }
+			for (i = 1; i <= k && i <= n; i++) print row[i]
+			print "a short window shows who is busy, not who leaks: run `leakfinder PID` on a suspect for a longer look"
+			exit (key[1] >= min ? 1 : 0)
+		}' "$tmp/a" "$tmp/b"
+	exit $?
+fi
+
+# ---- watch / run --------------------------------------------------------------------------------------------------------
+ncpu=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 1)
+clk=$(getconf CLK_TCK 2> /dev/null || echo 100)
+
+if [ "$mode" = run ]; then
+	[ ${#cmd[@]} -gt 0 ] || die "-- needs a COMMAND"
+	command -v "${cmd[0]}" > /dev/null || die "${cmd[0]}: command not found" 127
+	# a subshell runs it, so that a crash is reported by us and not by bash, and leaves its status in a file
+	( "${cmd[@]}" > "$tmp/out" 2>&1 < /dev/null; echo $? > "$tmp/status" ) 2> /dev/null &
+	child=$!
+	label="${cmd[*]}"
+	pid=''
+	for _ in $(seq 40); do
+		pid=$(pgrep -P "$child" | head -1)
+		[ -n "$pid" ] && break
+		kill -0 "$child" 2> /dev/null || break
+		sleep 0.05
+	done
+	if [ -z "$pid" ]; then # gone before the first look
+		wait "$child"; child=''
+		st=$(cat "$tmp/status" 2> /dev/null)
+		echo "leakfinder: $label ended at once with status ${st:-?}"
+		tail -n 5 "$tmp/out" 2> /dev/null | sed 's/^/  | /'
+		[ "${st:-1}" -eq 0 ]; exit $?
+	fi
+	prog=$pid
+else
+	[ -n "$target" ] || die "give a PID or NAME, or -- COMMAND (leakfinder -h)"
+	case $target in
+	*[!0-9]*)
+		pid=''
+		for p in $(pgrep -x -- "$target" | sort -rn) $(pgrep -f -- "$target" | sort -rn); do
+			[ "$p" != "$$" ] && [ "$p" != "$PPID" ] || continue
+			c=$(tr '\0' ' ' 2> /dev/null < "/proc/$p/cmdline") && [ -n "$c" ] || continue # gone already (pgrep's own subshell)
+			case $c in *leakfinder*) continue ;; esac # our own subshells
+			pid=$p; break
+		done
+		[ -n "$pid" ] || die "no process named $target" 1
+		;;
+	*) pid=$target ;;
+	esac
+	[ -r "/proc/$pid/status" ] || die "no process $pid (or not readable)" 1
+	label=$(awk '/^Name:/ { print $2 }' "/proc/$pid/status")
+fi
+case $pid in "$$") die "will not watch itself" ;; esac
+
+# one sample: an S line for the process, a T line for each thread
+sample() {
+	local d=/proc/$pid t=$1 maps=0 fds=0 sock=0 pipe=0 anon=0 reg=0 del=0 zomb=0 l c n=0
+	[ -r "$d/status" ] || return 1
+	maps=$(wc -l < "$d/maps" 2> /dev/null || echo 0)
+	while IFS= read -r l; do
+		fds=$((fds + 1))
+		case $l in
+		socket:*) sock=$((sock + 1)) ;;
+		pipe:*) pipe=$((pipe + 1)) ;;
+		anon_inode:*) anon=$((anon + 1)) ;;
+		/memfd:*) reg=$((reg + 1)) ;;
+		*"(deleted)") reg=$((reg + 1)); del=$((del + 1)) ;;
+		*) reg=$((reg + 1)) ;;
+		esac
+	done < <(find "$d/fd" -maxdepth 1 -type l -printf '%l\n' 2> /dev/null)
+	for c in $(cat "$d"/task/*/children 2> /dev/null); do
+		[ $((n += 1)) -le 200 ] || break
+		l=$(awk '{ s = $0; sub(/^.*\) /, "", s); print substr(s, 1, 1) }' "/proc/$c/stat" 2> /dev/null)
+		[ "$l" = Z ] && zomb=$((zomb + 1))
+	done
+	awk -v t="$t" -v maps="$maps" -v fds="$fds" -v sock="$sock" -v pipe="$pipe" -v anon="$anon" -v reg="$reg" -v del="$del" -v zomb="$zomb" -v pid="$pid" '
+		function after(s) { sub(/^.*\) /, "", s); return s }
+		FILENAME == "/proc/" pid "/status" { if ($1 == "VmRSS:") rss = $2; if ($1 == "RssAnon:") ra = $2; if ($1 == "RssFile:") rf = $2; if ($1 == "RssShmem:") rs = $2; if ($1 == "VmSwap:") sw = $2; if ($1 == "Threads:") th = $2; next }
+		FILENAME == "/proc/" pid "/smaps_rollup" { if ($1 == "Pss:") pss = $2; next }
+		FILENAME == "/proc/" pid "/stat" { f = split(after($0), x, " "); pt = x[12] + x[13]; mj = x[10]; next }
+		match(FILENAME, /\/task\/[0-9]+\//) {
+			tid = substr(FILENAME, RSTART + 6, RLENGTH - 7)
+			if (FILENAME ~ /\/status$/) { if ($1 == "Name:") name[tid] = $2; if ($1 == "voluntary_ctxt_switches:") vol[tid] = $2; if ($1 == "nonvoluntary_ctxt_switches:") nv[tid] = $2 }
+			else if (FILENAME ~ /\/stat$/) { split(after($0), x, " "); st[tid] = x[1]; tk[tid] = x[12] + x[13] }
+			else if (FILENAME ~ /\/sched$/) { if ($1 == "se.nr_migrations") mg[tid] = $3 }
+			seen[tid] = 1
+		}
+		END {
+			for (tid in seen) { if (st[tid] == "R") run++; printf "T\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n", t, tid, name[tid], st[tid], vol[tid], nv[tid], tk[tid], mg[tid] + 0; v += vol[tid]; w += nv[tid] }
+			printf "S\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", t, rss, ra, rf, rs, sw, pss, th, maps, fds, sock, pipe, anon, reg, del, pt, mj, zomb, run + 0, v + w
+		}' "$d/status" "$d/smaps_rollup" "$d/stat" "$d"/task/*/status "$d"/task/*/stat "$d"/task/*/sched 2> /dev/null
+}
+
+start=$EPOCHREALTIME
+: > "$tmp/samples"
+taken=0
+ended=''
+while :; do
+	now=$(awk "BEGIN { printf \"%.3f\", $EPOCHREALTIME - $start }")
+	sample "$now" >> "$tmp/samples" || { ended=$now; break; }
+	taken=$((taken + 1))
+	awk "BEGIN { exit !($now + $step > $secs + 0.0001) }" && break
+	sleep "$step"
+done
+
+status=''
+if [ -n "$ended" ] && [ -n "$child" ]; then
+	wait "$child"
+	status=$(cat "$tmp/status" 2> /dev/null)
+	child='' prog=''
+fi
+[ -n "$csv" ] && cp "$tmp/samples" "$csv"
+
+echo "leakfinder: $label (pid $pid), $taken samples over $(awk "BEGIN { printf \"%.0f\", $EPOCHREALTIME - $start }") s, $ncpu CPUs"
+bad=0
+if [ -n "$ended" ]; then
+	if [ "$mode" = run ]; then
+		if [ "${status:-0}" -gt 128 ]; then
+			sig=$(kill -l $((status - 128)) 2> /dev/null)
+			echo "PROBLEM  crash       the program died of signal ${sig:-$((status - 128))} after $ended s"
+			bad=1
+		elif [ "${status:-0}" -ne 0 ]; then
+			echo "PROBLEM  exit        the program exited with status $status after $ended s"
+			bad=1
+		else
+			echo "ok       exit        the program finished by itself after $ended s (status 0)"
+		fi
+		[ "$bad" -ne 0 ] && tail -n 5 "$tmp/out" 2> /dev/null | sed 's/^/                      | /'
+	else
+		echo "ok       exit        the process ended after $ended s (its exit status is not visible from outside; use -- COMMAND)"
+	fi
+fi
+[ "$taken" -ge 2 ] || { [ "$bad" -eq 0 ] && echo "too few samples to judge (the process ended at once)"; exit "$bad"; }
+
+limit=$(awk '/^Max open files/ { print $4 }' "/proc/$pid/limits" 2> /dev/null)
+awk -F'\t' -v min="$mingrow" -v ncpu="$ncpu" -v clk="$clk" -v pid="$pid" -v limit="${limit:-0}" '
+	function kib(x,   a) { a = x < 0 ? -x : x; return a >= 1048576 ? sprintf("%.1f GiB", x / 1048576) : a >= 1024 ? sprintf("%.1f MiB", x / 1024) : sprintf("%d KiB", x) }
+	function rate(x, dt) { return dt > 0 ? x / dt : 0 }
+	# fit column c over the samples: sets g (last - first), sl (per second), r2, up (share of steps that did not fall)
+	function fit(c,   i, sx, sy, sxx, sxy, syy, d, ok) {
+		sx = sy = sxx = sxy = syy = ok = 0
+		for (i = 1; i <= n; i++) { sx += T[i]; sy += V[c, i]; sxx += T[i] * T[i]; sxy += T[i] * V[c, i]; syy += V[c, i] * V[c, i]; if (i > 1 && V[c, i] >= V[c, i - 1]) ok++ }
+		d = n * sxx - sx * sx
+		sl = d != 0 ? (n * sxy - sx * sy) / d : 0
+		r2 = (d != 0 && n * syy - sy * sy != 0) ? (n * sxy - sx * sy) ^ 2 / (d * (n * syy - sy * sy)) : 0
+		g = V[c, n] - V[c, 1]
+		up = n > 1 ? ok / (n - 1) : 1
+	}
+	function say(level, what, text) { printf "%-8s %-11s %s\n", level, what, text; if (level != "ok" && level != "info") bad = 1 }
+	$1 == "S" { n++; for (k = 2; k <= NF; k++) V[k, n] = $k; T[n] = $2 }
+	$1 == "T" {
+		id = $3
+		if (!(id in first)) { first[id] = $2; v0[id] = $6; n0[id] = $7; k0[id] = $8; m0[id] = $9 }
+		last[id] = $2; v1[id] = $6; n1[id] = $7; k1[id] = $8; m1[id] = $9; nm[id] = $4
+		cnt[id]++; if ($5 == "D") dn[id]++; if ($5 == "R") rn[id]++
+	}
+	END {
+		dt = T[n] - T[1]
+		if (dt <= 0) exit 0
+		# column numbers in S: 3 rss 4 anon 5 file 6 shm 7 swap 8 pss 9 threads 10 maps 11 fds 12 sock 13 pipe 14 anon_inode 15 reg 16 deleted 17 ticks 18 majflt 19 zombies 20 running 21 switches
+		fit(4)
+		if (n >= 6 && g >= min && sl > 0 && up >= 0.75 && r2 >= 0.9)
+			say("PROBLEM", "memory", sprintf("anonymous memory %s -> %s: +%s in %.0f s (%s/min), rose in %.0f%% of steps, fit R2 %.2f - looks like a leak", kib(V[4, 1]), kib(V[4, n]), kib(g), dt, kib(sl * 60), up * 100, r2))
+		else if (g >= min && sl > 0 && (up >= 0.5 || r2 >= 0.6))
+			say("WATCH", "memory", sprintf("anonymous memory rose %s -> %s (+%s, %s/min) but not steadily (steps up %.0f%%, R2 %.2f): growth, caches or warm-up; watch longer", kib(V[4, 1]), kib(V[4, n]), kib(g), kib(sl * 60), up * 100, r2))
+		else
+			say("ok", "memory", sprintf("anonymous memory %s -> %s (%s%s), resident total %s, shared/file %s", kib(V[4, 1]), kib(V[4, n]), g >= 0 ? "+" : "-", kib(g >= 0 ? g : -g), kib(V[3, n]), kib(V[5, n] + V[6, n])))
+		fit(7)
+		if (g >= min && sl > 0 && up >= 0.75) say("WATCH", "swap", sprintf("swapped-out memory grew by %s: the system is under memory pressure", kib(g)))
+		fit(11)
+		if (g >= 5 && up >= 0.9 && sl > 0 && r2 >= 0.8)
+			say("PROBLEM", "fds", sprintf("open descriptors %d -> %d (+%d): sockets %+d, pipes %+d, files %+d, anon %+d%s - not closed", V[11, 1], V[11, n], g, V[12, n] - V[12, 1], V[13, n] - V[13, 1], V[15, n] - V[15, 1], V[14, n] - V[14, 1], limit > 0 ? sprintf(", limit %d", limit) : ""))
+		else if (g >= 3 && sl > 0 && up >= 0.8)
+			say("WATCH", "fds", sprintf("open descriptors rose %d -> %d (+%d); watch longer", V[11, 1], V[11, n], g))
+		else
+			say("ok", "fds", sprintf("%d open (%d sockets, %d pipes, %d files)%s", V[11, n], V[12, n], V[13, n], V[15, n], limit > 0 ? sprintf(", %.0f%% of the limit %d", 100 * V[11, n] / limit, limit) : ""))
+		if (limit > 0 && V[11, n] >= 0.8 * limit) say("PROBLEM", "fds", sprintf("%d of %d descriptors in use: the next ones fail with EMFILE", V[11, n], limit))
+		if (V[16, n] > 0) say("WATCH", "deleted", sprintf("%d files deleted but still open (their disk space is not freed until closed)", V[16, n]))
+		fit(9)
+		if (g >= 3 && up >= 0.9 && sl > 0) say("PROBLEM", "threads", sprintf("threads %d -> %d (+%d) and never fewer: threads are started and not joined", V[9, 1], V[9, n], g))
+		else say("ok", "threads", sprintf("%d threads", V[9, n]))
+		fit(10)
+		if (g >= 50 && up >= 0.9 && sl > 0) say("WATCH", "mappings", sprintf("memory mappings %d -> %d (+%d): mmap without munmap, or fragmentation", V[10, 1], V[10, n], g))
+		fit(19)
+		if (V[19, n] >= 1 && up >= 0.9 && g >= 0) say("WATCH", "zombies", sprintf("%d child processes finished and not waited for", V[19, n]))
+		# context switches and CPU, summed over the threads
+		dv = dn_ = dk = dm = 0
+		for (id in first) { span = last[id] - first[id]; if (span <= 0) continue; dv += v1[id] - v0[id]; dn_ += n1[id] - n0[id]; dk += k1[id] - k0[id]; dm += m1[id] - m0[id] }
+		cpu = 100 * rate(dk / clk, dt); vr = rate(dv, dt); nr = rate(dn_, dt); mr = rate(dm, dt)
+		line = sprintf("%.0f voluntary/s, %.0f involuntary/s, %.0f%% of one CPU", vr, nr, cpu)
+		if (mr > 0) line = line sprintf(", %.0f CPU migrations/s", mr)
+		if (nr >= 500 && cpu >= 90) say("WATCH", "switches", line " - preempted often: more runnable threads than CPUs, or a busy neighbour")
+		else if (vr >= 10000) say("WATCH", "switches", line " - a switch storm: threads block and wake all the time (lock convoy, tiny work items, a yield or sleep(0) loop, a chatty pipe); fine for a server under load, not for an idle program")
+		else if (mr >= 500) say("WATCH", "switches", line " - threads bounce between CPUs; pinning (taskset) or fewer threads may help")
+		else say("ok", "switches", line)
+		# the threads that switch most
+		for (id in first) { span = last[id] - first[id]; if (span <= 0) continue; sc[id] = rate((v1[id] - v0[id]) + (n1[id] - n0[id]), span) }
+		for (r = 1; r <= 3; r++) {
+			b = ""; bv = 0
+			for (id in sc) if (!(id in shown) && sc[id] > bv) { bv = sc[id]; b = id }
+			if (b == "" || bv < 50) break
+			shown[b] = 1; span = last[b] - first[b]
+			printf "%-8s %-11s thread %s (%s): %.0f voluntary/s, %.0f involuntary/s, %.0f%% CPU\n", "", "", b, nm[b], rate(v1[b] - v0[b], span), rate(n1[b] - n0[b], span), 100 * rate((k1[b] - k0[b]) / clk, span)
+		}
+		# stalls
+		stuck = 0
+		for (id in first) if (cnt[id] >= 4 && dn[id] / cnt[id] >= 0.8) { say("PROBLEM", "blocked", sprintf("thread %s (%s) sat in uninterruptible sleep (D) in %.0f%% of the samples: disk, NFS or a driver is not answering", id, nm[id], 100 * dn[id] / cnt[id])); stuck = 1 }
+		for (id in first) {
+			span = last[id] - first[id]
+			if (cnt[id] >= 4 && span >= 3 && rn[id] / cnt[id] >= 0.9 && rate(v1[id] - v0[id], span) < 5 && 100 * rate((k1[id] - k0[id]) / clk, span) >= 90) { say("WATCH", "spinning", sprintf("thread %s (%s) ran flat out and never blocked: a busy loop or a spinlock", id, nm[id])); stuck = 1 }
+		}
+		if (n >= 5 && dt >= 3 && V[21, n] - V[21, 1] <= dt / 2 && V[17, n] - V[17, 1] <= 1) {
+			say("info", "idle", sprintf("(almost) no thread ran or switched for %.0f s: idle, or hung (deadlock, waiting for a peer that never answers).", dt))
+			printf "%-8s %-11s tell which: gdb -p %s -batch -ex \"thread apply all bt\"  (threads all inside futex_wait / pthread_mutex_lock = a lock wait)\n", "", "", pid
+			stuck = 1
+		}
+		if (!stuck) say("ok", "stalls", "no thread stuck or spinning")
+		fit(18)
+		if (V[18, n] - V[18, 1] >= 50 && rate(V[18, n] - V[18, 1], dt) >= 5) say("WATCH", "faults", sprintf("%d major page faults (%.0f/s): the program waits on the disk for its own memory (swapping or a mapped file too big for RAM)", V[18, n] - V[18, 1], rate(V[18, n] - V[18, 1], dt)))
+		exit bad
+	}' "$tmp/samples"
+rc=$?
+[ "$bad" -ne 0 ] && rc=1
+exit "$rc"
