@@ -1,6 +1,8 @@
 #!/usr/bin/env bats
 # leakfinder: each test runs a small python3 program that misbehaves in one way and checks the verdict.
 
+bats_require_minimum_version 1.5.0
+
 setup() {
 	cd "$BATS_TEST_DIRNAME/.."
 	command -v python3 > /dev/null || skip "python3 needed for the fixtures"
